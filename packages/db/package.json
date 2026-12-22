@@ -31,7 +31,7 @@
     "@convex-dev/eslint-plugin": "6.0.1",
     "@types/lodash": "4.14.202",
     "eslint": "10.11.0",
-    "typescript": "5.9.3",
+    "typescript": "7.1.2",
     "typescript-eslint": "8.71.0"
   }
 }
