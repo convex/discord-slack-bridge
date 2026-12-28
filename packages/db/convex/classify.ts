@@ -14,7 +14,8 @@ const MAX_MESSAGE_CHARS = 4000;
 const EARLIER_MESSAGES = 20;
 const MAX_EARLIER_CHARS = 1000;
 const ONLY_THE_MESSAGE =
-  " Judge `message` only; `earlierMessages` and `replyTo` are the conversation before it.";
+  " Judge `message` only; `earlierMessages` and `replyTo` are the conversation before it, " +
+  "and `sameAuthor` marks the ones written by the author of `message`.";
 
 export const MESSAGE_CATEGORIES = {
   normal: "Ordinary conversation that needs no action.",
@@ -72,6 +73,15 @@ const dmQuestion = (isModerator: boolean) =>
       ONLY_THE_MESSAGE,
   }) as const;
 
+const HELPFUL_QUESTION = {
+  type: "noul",
+  instructions:
+    "Does this message genuinely help someone else with their question or problem, such as an answer, a fix, a working example, " +
+    "a relevant docs link or a useful debugging step? Asking a question, thanking someone, agreeing, small talk, promotion, " +
+    "the author solving their own problem, and only offering to help are no." +
+    ONLY_THE_MESSAGE,
+} as const;
+
 // Only asked when the message tags the Convex team.
 const TEAM_PING_QUESTIONS = {
   aggressive: {
@@ -109,14 +119,14 @@ export const reasonFor = (category: string, confidence: number | undefined) =>
 
 const messageForClassification = v.object({
   text: v.string(),
-  author: v.string(),
   threadName: v.optional(v.string()),
 });
 
-const earlierMessage = v.object({ author: v.string(), text: v.string() });
+const earlierMessage = v.object({ sameAuthor: v.boolean(), text: v.string() });
 
 const messageWithContext = v.object({
   ...messageForClassification.fields,
+  author: v.string(),
   earlierMessages: v.array(earlierMessage),
   replyTo: v.optional(earlierMessage),
   mentionedPeople: v.number(),
@@ -129,7 +139,8 @@ export const getMessageForClassification = internalQuery({
   handler: async ({ db }, { messageId }) => {
     const message = await db.get("messages", messageId);
     if (!message || !message.cleanContent.trim()) return null;
-    const [thread, earlier, replied] = await Promise.all([
+    const [author, thread, earlier, replied] = await Promise.all([
+      db.get("users", message.authorId),
       message.threadId ? db.get("threads", message.threadId) : null,
       db
         .query("messages")
@@ -148,26 +159,20 @@ export const getMessageForClassification = internalQuery({
             .unique()
         : null,
     ]);
-    const name = async (m: Doc<"messages">) => {
-      const user = await db.get("users", m.authorId);
-      return user?.displayName ?? user?.username ?? "unknown";
-    };
-    const brief = async (m: Doc<"messages">) => ({
-      author: await name(m),
+    const brief = (m: Doc<"messages">) => ({
+      sameAuthor: m.authorId === message.authorId,
       text: m.cleanContent.slice(0, MAX_EARLIER_CHARS),
     });
     const kept = (m: Doc<"messages"> | null): m is Doc<"messages"> =>
       !!m && !m.deleted && !!m.cleanContent.trim();
     return {
       text: message.cleanContent.slice(0, MAX_MESSAGE_CHARS),
-      author: await name(message),
+      author: author?.displayName ?? author?.username ?? "unknown",
       threadName: thread?.name,
-      earlierMessages: await Promise.all(
-        earlier.filter(kept).reverse().map(brief),
-      ),
+      earlierMessages: earlier.filter(kept).reverse().map(brief),
       replyTo:
         kept(replied) && (message.privateChannel || !replied.privateChannel)
-          ? await brief(replied)
+          ? brief(replied)
           : undefined,
       mentionedPeople: new Set(message.content.match(/<@!?\d+>/g)).size,
       isModerator: !!message.fromModerator,
@@ -191,7 +196,7 @@ export const suggestReason = internalAction({
       });
     if (!message) return "Removed by a moderator";
     const { answers } = await decide(
-      { message: message.text, author: message.author },
+      { message: message.text },
       {
         category: {
           type: "choice",
@@ -215,11 +220,7 @@ export const getMessageByDiscordId = internalQuery({
       .withIndex("id", (q) => q.eq("id", discordMessageId))
       .unique();
     if (!message || !message.cleanContent.trim()) return null;
-    const author = await db.get("users", message.authorId);
-    return {
-      text: message.cleanContent.slice(0, MAX_MESSAGE_CHARS),
-      author: author?.displayName ?? author?.username ?? "unknown",
-    };
+    return { text: message.cleanContent.slice(0, MAX_MESSAGE_CHARS) };
   },
 });
 
@@ -294,7 +295,6 @@ export const classifyMessage = internalAction({
 
     const state = {
       message: message.text,
-      author: message.author,
       thread: message.threadName,
       earlierMessages: message.earlierMessages,
       replyTo: message.replyTo,
@@ -327,6 +327,7 @@ export const classifyMessage = internalAction({
       },
       ban: BAN_QUESTION,
       dm: dmQuestion(message.isModerator),
+      helpful: HELPFUL_QUESTION,
       ...(pingedTeam ? TEAM_PING_QUESTIONS : {}),
     });
 
@@ -335,6 +336,8 @@ export const classifyMessage = internalAction({
       throw new Error("Jev returned an unexpected answer type");
     const banScore = answers.ban.type === "noul" ? answers.ban.noul : 0;
     const dmScore = answers.dm.type === "noul" ? answers.dm.noul : 0;
+    const helpfulScore =
+      answers.helpful.type === "noul" ? answers.helpful.noul : 0;
     const scamScore =
       (answer.probabilities?.spam ?? 0) +
       (answer.probabilities?.fraud_or_illegal ?? 0);
@@ -351,7 +354,7 @@ export const classifyMessage = internalAction({
         }
       : undefined;
     console.log(
-      `classified "${message.text.slice(0, 60)}" by ${message.author}: ${answer.choice} (confidence ${answer.confidence}, scam ${scamScore.toFixed(2)}, ban ${banScore}, dm ${dmScore}${teamPing ? `, team ping ${JSON.stringify(teamPing)}` : ""})`,
+      `classified "${message.text.slice(0, 60)}" by ${message.author}: ${answer.choice} (confidence ${answer.confidence}, scam ${scamScore.toFixed(2)}, ban ${banScore}, dm ${dmScore}, helpful ${helpfulScore}${teamPing ? `, team ping ${JSON.stringify(teamPing)}` : ""})`,
     );
     await ctx.runMutation(internal.moderation.applyPolicy, {
       messageId,
@@ -362,6 +365,11 @@ export const classifyMessage = internalAction({
       scamScore,
       teamPing,
     });
+    if (helpfulScore >= THRESHOLD_DEFAULTS.helpful) {
+      await ctx.runMutation(internal.helpPoints.giveAutomatically, {
+        messageId,
+      });
+    }
     if (
       answer.choice === "needs_help" &&
       (answer.confidence ?? 0) >= THRESHOLD_DEFAULTS.needs_help

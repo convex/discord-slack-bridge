@@ -2,9 +2,10 @@ import { TableAggregate } from "@convex-dev/aggregate";
 import { ConvexError, v } from "convex/values";
 import { components, internal } from "./_generated/api";
 import { DataModel } from "./_generated/dataModel";
-import { internalMutation } from "./_generated/server";
+import { internalMutation, MutationCtx } from "./_generated/server";
 import { apiMutation, apiQuery } from "./apiFunctions";
 import { limitPerPerson } from "./limits";
+import { loadMessage } from "./moderation";
 
 export const SMALLEST_POINT = 0.1;
 
@@ -13,6 +14,55 @@ const ranks = new TableAggregate<{
   DataModel: DataModel;
   TableName: "helpers";
 }>(components.helperRanks, { sortKey: (helper) => -helper.points });
+
+const alreadyGiven = (ctx: MutationCtx, discordMessageId: string) =>
+  ctx.db
+    .query("helpPoints")
+    .withIndex("by_discordMessageId", (q) =>
+      q.eq("discordMessageId", discordMessageId),
+    )
+    .first();
+
+const addPoint = async (
+  ctx: MutationCtx,
+  args: { discordUserId: string; discordMessageId: string; givenBy: string },
+) => {
+  await ctx.db.insert("helpPoints", args);
+  const helper = await ctx.db
+    .query("helpers")
+    .withIndex("by_discordUserId", (q) =>
+      q.eq("discordUserId", args.discordUserId),
+    )
+    .unique();
+  if (helper) {
+    const points = helper.points + 1;
+    await ctx.db.patch("helpers", helper._id, { points });
+    await ranks.replace(ctx, helper, { ...helper, points });
+    return points;
+  }
+  const id = await ctx.db.insert("helpers", {
+    discordUserId: args.discordUserId,
+    points: 1,
+  });
+  const created = await ctx.db.get("helpers", id);
+  if (created) await ranks.insert(ctx, created);
+  return 1;
+};
+
+export const giveAutomatically = internalMutation({
+  args: { messageId: v.id("messages") },
+  returns: v.null(),
+  handler: async (ctx, { messageId }) => {
+    const found = await loadMessage(ctx, messageId);
+    if (!found || (await alreadyGiven(ctx, found.message.id))) return null;
+    await addPoint(ctx, {
+      discordUserId: found.author.id,
+      discordMessageId: found.message.id,
+      givenBy: "auto",
+    });
+    return null;
+  },
+});
 
 export const give = apiMutation({
   args: {
@@ -25,13 +75,7 @@ export const give = apiMutation({
     if (args.discordUserId === args.givenBy) {
       throw new ConvexError("You can't give yourself a helper point.");
     }
-    const already = await ctx.db
-      .query("helpPoints")
-      .withIndex("by_discordMessageId", (q) =>
-        q.eq("discordMessageId", args.discordMessageId),
-      )
-      .first();
-    if (already) {
+    if (await alreadyGiven(ctx, args.discordMessageId)) {
       throw new ConvexError("That message already got a helper point.");
     }
     const limit = await limitPerPerson(
@@ -42,26 +86,7 @@ export const give = apiMutation({
     if (!limit.ok) {
       throw new ConvexError("You already gave them a point today.");
     }
-    await ctx.db.insert("helpPoints", args);
-    const helper = await ctx.db
-      .query("helpers")
-      .withIndex("by_discordUserId", (q) =>
-        q.eq("discordUserId", args.discordUserId),
-      )
-      .unique();
-    if (helper) {
-      const points = helper.points + 1;
-      await ctx.db.patch("helpers", helper._id, { points });
-      await ranks.replace(ctx, helper, { ...helper, points });
-      return points;
-    }
-    const id = await ctx.db.insert("helpers", {
-      discordUserId: args.discordUserId,
-      points: 1,
-    });
-    const created = await ctx.db.get("helpers", id);
-    if (created) await ranks.insert(ctx, created);
-    return 1;
+    return await addPoint(ctx, args);
   },
 });
 
