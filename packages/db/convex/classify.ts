@@ -72,6 +72,15 @@ const dmQuestion = (isModerator: boolean) =>
       ONLY_THE_MESSAGE,
   }) as const;
 
+const HELPFUL_QUESTION = {
+  type: "noul",
+  instructions:
+    "Does this message genuinely help someone else with their question or problem, such as an answer, a fix, a working example, " +
+    "a relevant docs link or a useful debugging step? Asking a question, thanking someone, agreeing, small talk, promotion, " +
+    "the author solving their own problem, and only offering to help are no." +
+    ONLY_THE_MESSAGE,
+} as const;
+
 // Only asked when the message tags the Convex team.
 const TEAM_PING_QUESTIONS = {
   aggressive: {
@@ -327,6 +336,7 @@ export const classifyMessage = internalAction({
       },
       ban: BAN_QUESTION,
       dm: dmQuestion(message.isModerator),
+      helpful: HELPFUL_QUESTION,
       ...(pingedTeam ? TEAM_PING_QUESTIONS : {}),
     });
 
@@ -335,6 +345,8 @@ export const classifyMessage = internalAction({
       throw new Error("Jev returned an unexpected answer type");
     const banScore = answers.ban.type === "noul" ? answers.ban.noul : 0;
     const dmScore = answers.dm.type === "noul" ? answers.dm.noul : 0;
+    const helpfulScore =
+      answers.helpful.type === "noul" ? answers.helpful.noul : 0;
     const scamScore =
       (answer.probabilities?.spam ?? 0) +
       (answer.probabilities?.fraud_or_illegal ?? 0);
@@ -351,7 +363,7 @@ export const classifyMessage = internalAction({
         }
       : undefined;
     console.log(
-      `classified "${message.text.slice(0, 60)}" by ${message.author}: ${answer.choice} (confidence ${answer.confidence}, scam ${scamScore.toFixed(2)}, ban ${banScore}, dm ${dmScore}${teamPing ? `, team ping ${JSON.stringify(teamPing)}` : ""})`,
+      `classified "${message.text.slice(0, 60)}" by ${message.author}: ${answer.choice} (confidence ${answer.confidence}, scam ${scamScore.toFixed(2)}, ban ${banScore}, dm ${dmScore}, helpful ${helpfulScore}${teamPing ? `, team ping ${JSON.stringify(teamPing)}` : ""})`,
     );
     await ctx.runMutation(internal.moderation.applyPolicy, {
       messageId,
@@ -362,6 +374,11 @@ export const classifyMessage = internalAction({
       scamScore,
       teamPing,
     });
+    if (helpfulScore >= THRESHOLD_DEFAULTS.helpful) {
+      await ctx.runMutation(internal.helpPoints.giveAutomatically, {
+        messageId,
+      });
+    }
     if (
       answer.choice === "needs_help" &&
       (answer.confidence ?? 0) >= THRESHOLD_DEFAULTS.needs_help

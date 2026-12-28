@@ -13,6 +13,7 @@ export const THRESHOLD_DEFAULTS = {
   convex_self_promo: 0.9,
   raid: 0.8,
   needs_help: 0.8,
+  helpful: 0.8,
   team_ping: 0.8,
   tag: 0.5,
 };
